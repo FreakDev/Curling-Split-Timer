@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0b1220" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="CST" />
+    <title>Curling Split Timer (CST)</title>
+  </head>
+  <body>
+    <div id="app">
+      <div class="stage" id="stage">
+        <video id="video" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+
+        <div class="hud-top">
+          <div class="status-pill" id="statusPill">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText">Choisissez caméra ou vidéo</span>
+          </div>
+          <div class="fps-pill" id="fpsPill">-- fps</div>
+        </div>
+
+        <div class="timer-card" id="timerCard">
+          <div class="timer-label" id="timerLabel">SPLIT BACK → HOG</div>
+          <div class="timer-value" id="timerValue">--.--</div>
+          <div class="timer-sub" id="timerSub">En attente d'une pierre</div>
+        </div>
+
+        <div class="history-strip" id="historyStrip" aria-label="Historique des lancers"></div>
+
+        <div class="controls-bar">
+          <button class="btn btn-primary" id="btnCamera">Caméra</button>
+          <label class="btn" for="fileInput">Vidéo</label>
+          <input id="fileInput" type="file" accept="video/*" hidden />
+          <button class="btn" id="btnAutoCal">Auto-calibrer</button>
+          <button class="btn" id="btnBgCapture">Glace vide</button>
+          <button class="btn btn-icon" id="btnPlayPause" hidden title="Lecture / Pause">⏸</button>
+          <button class="btn btn-icon" id="btnToggleCal" title="Afficher / verrouiller repères">✎</button>
+        </div>
+
+        <div class="hint-banner" id="hintBanner" hidden></div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
