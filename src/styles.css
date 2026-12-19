@@ -214,10 +214,11 @@ body,
 
 .hint-banner {
   position: absolute;
-  bottom: max(120px, calc(env(safe-area-inset-bottom) + 110px));
+  bottom: max(140px, calc(env(safe-area-inset-bottom) + 132px));
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(15, 23, 42, 0.92);
+  z-index: 20;
+  background: rgba(15, 23, 42, 0.94);
   border: 1px solid var(--accent);
   color: var(--text);
   border-radius: 12px;

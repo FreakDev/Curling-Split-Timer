@@ -442,10 +442,11 @@ function startFrameLoop(): void {
 
   const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
   if (hasRVFC) {
-    const step = (_now: number, meta: VideoFrameCallbackMetadata) => {
+    const step = (nowMs: number, meta: VideoFrameCallbackMetadata) => {
       if (myLoopId !== runningLoopId) return;
-      if (!video.paused && !video.ended) {
-        onVideoFrame(meta.mediaTime);
+      if (!video.paused && !video.ended && video.readyState >= 2) {
+        const t = isVideoFileMode ? meta.mediaTime : nowMs / 1000;
+        onVideoFrame(t);
       } else {
         drawOverlay();
       }
@@ -455,7 +456,7 @@ function startFrameLoop(): void {
   } else {
     const step = () => {
       if (myLoopId !== runningLoopId) return;
-      if (!video.paused && !video.ended) {
+      if (!video.paused && !video.ended && video.readyState >= 2) {
         const t = isVideoFileMode ? video.currentTime : performance.now() / 1000;
         onVideoFrame(t);
       } else {
@@ -477,35 +478,101 @@ function stopCurrentSource(): void {
     URL.revokeObjectURL(fileUrl);
     fileUrl = null;
   }
+  video.pause();
   video.srcObject = null;
-  video.removeAttribute('src');
-  video.load();
+  if (video.hasAttribute('src')) {
+    video.removeAttribute('src');
+    video.load();
+  }
   btnPlayPause.hidden = true;
 }
 
-async function startCamera(): Promise<void> {
-  stopCurrentSource();
-  isVideoFileMode = false;
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+async function openCameraStream(): Promise<MediaStream> {
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    throw new Error(
+      window.isSecureContext
+        ? 'API caméra non disponible dans ce navigateur'
+        : 'HTTPS requis pour ouvrir la caméra',
+    );
+  }
+
+  const attempts: MediaStreamConstraints[] = [
+    {
       audio: false,
       video: {
         facingMode: { ideal: 'environment' },
-        frameRate: { ideal: 60, min: 24 },
+        frameRate: { ideal: 60 },
         width: { ideal: 1280 },
         height: { ideal: 1920 },
       },
-    });
+    },
+    {
+      audio: false,
+      video: {
+        facingMode: { ideal: 'environment' },
+      },
+    },
+    {
+      audio: false,
+      video: true,
+    },
+  ];
+
+  let lastErr: unknown;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      const name = err instanceof DOMException ? err.name : '';
+      // Si l'utilisateur refuse la permission ou aucune caméra n'existe, inutile de réessayer
+      if (name === 'NotAllowedError' || name === 'NotFoundError' || name === 'SecurityError') {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error('caméra indisponible');
+}
+
+function waitForVideoMetadata(el: HTMLVideoElement): Promise<void> {
+  if (el.readyState >= 1 && el.videoWidth > 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      el.removeEventListener('loadedmetadata', done);
+      resolve();
+    };
+    el.addEventListener('loadedmetadata', done, { once: true });
+    window.setTimeout(done, 1500);
+  });
+}
+
+async function startCamera(silentIfBlocked = false): Promise<void> {
+  stopCurrentSource();
+  isVideoFileMode = false;
+  statusText.textContent = 'Ouverture de la caméra…';
+  try {
+    const stream = await openCameraStream();
     activeStream = stream;
-    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+    video.autoplay = true;
     video.loop = false;
+    video.srcObject = stream;
+    await waitForVideoMetadata(video);
     await video.play();
     tracker.resetRunState();
     startFrameLoop();
     showHint('Caméra active : cliquez Auto-calibrer ou ajustez les 4 repères, puis Glace vide.');
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'accès caméra refusé';
-    showHint(`Impossible d'ouvrir la caméra : ${msg}`, 5000);
+    const errName = err instanceof DOMException ? err.name : '';
+    const errMsg = err instanceof Error ? err.message : 'accès caméra refusé';
+    if (silentIfBlocked && (errName === 'NotAllowedError' || errName === 'AbortError')) {
+      statusText.textContent = 'Appuyez sur Caméra pour démarrer';
+      return;
+    }
+    const detail = errName ? `${errName} — ${errMsg}` : errMsg;
+    statusText.textContent = `Caméra bloquée (${errName || 'erreur'})`;
+    showHint(`Impossible d'ouvrir la caméra : ${detail}`, 9000);
   }
 }
 
@@ -654,3 +721,6 @@ window.addEventListener('resize', drawOverlay);
 window.addEventListener('orientationchange', () => {
   window.setTimeout(drawOverlay, 150);
 });
+
+// Tente d'ouvrir la caméra automatiquement dès le chargement de la page
+void startCamera(true);
