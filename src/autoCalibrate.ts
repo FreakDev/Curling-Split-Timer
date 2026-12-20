@@ -16,6 +16,8 @@ interface IceAnalysis {
   height: number;
   luma: Float32Array;
   isColored: Uint8Array;
+  isRedHouse: Uint8Array;
+  isBlueHouse: Uint8Array;
   isHouseColor: Uint8Array;
 }
 
@@ -45,6 +47,8 @@ function analyzeIceFrame(rgba: Uint8ClampedArray, width: number, height: number)
   const n = width * height;
   const luma = new Float32Array(n);
   const isColored = new Uint8Array(n);
+  const isRedHouse = new Uint8Array(n);
+  const isBlueHouse = new Uint8Array(n);
   const isHouseColor = new Uint8Array(n);
 
   for (let i = 0; i < n; i++) {
@@ -57,12 +61,18 @@ function analyzeIceFrame(rgba: Uint8ClampedArray, width: number, height: number)
     }
     const isRed = stats.hue <= 30 || stats.hue >= 325;
     const isBluePurple = stats.hue >= 185 && stats.hue <= 275;
-    if ((isRed || isBluePurple) && stats.sat > 0.08 && stats.luma > 70 && stats.luma < 215) {
-      isHouseColor[i] = 1;
+    if (stats.sat > 0.08 && stats.luma > 70 && stats.luma < 215) {
+      if (isRed) {
+        isRedHouse[i] = 1;
+        isHouseColor[i] = 1;
+      } else if (isBluePurple) {
+        isBlueHouse[i] = 1;
+        isHouseColor[i] = 1;
+      }
     }
   }
 
-  return { width, height, luma, isColored, isHouseColor };
+  return { width, height, luma, isColored, isRedHouse, isBlueHouse, isHouseColor };
 }
 
 interface DetectedLine {
@@ -75,14 +85,15 @@ interface DetectedLine {
 /**
  * Cherche la bande épaisse de la hog line dans la moitié inférieure de l'image,
  * y compris en fort angle oblique (jusqu'à ±36°) pour une caméra décalée sur le côté.
+ * Exige de la glace claire des deux côtés pour éviter la bande de fond de piste.
  */
 function detectHogLine(info: IceAnalysis): DetectedLine | null {
   const { width, height, luma, isColored } = info;
   const cx = width * 0.5;
-  const yStart = Math.floor(height * 0.46);
+  const yStart = Math.floor(height * 0.51);
   const yEnd = Math.floor(height * 0.94);
   const xMargin = Math.floor(width * 0.04);
-  const iceOffset = Math.max(6, Math.round(height * 0.055));
+  const iceOffset = Math.max(5, Math.round(height * 0.026));
 
   let best: DetectedLine | null = null;
 
@@ -124,9 +135,11 @@ function detectHogLine(info: IceAnalysis): DetectedLine | null {
         samples++;
 
         const lCenter = luma[y * width + x];
-        const surround = (luma[ay * width + ax] + luma[by * width + bx]) * 0.5;
+        const lA = luma[ay * width + ax];
+        const lB = luma[by * width + bx];
 
-        if (surround > 135) {
+        if (lA > 130 && lB > 130) {
+          const surround = (lA + lB) * 0.5;
           const drop = surround - lCenter;
           const isHitDark = drop > 12;
           const isHitColor = isColored[y * width + x] === 1;
@@ -174,26 +187,29 @@ function median(values: number[]): number {
 }
 
 /**
- * Repère la maison au-dessus de la hog line et estime ses extrémités gauche, droite et arrière
- * en tenant compte d'une éventuelle inclinaison latérale (caméra sur le côté de la piste).
+ * Repère la maison au-dessus de la hog line et estime ses extrémités gauche, droite et arrière.
+ * Isole la couleur dominante de l'anneau extérieur de 12 pieds (évite la bande rouge du fond de piste),
+ * exige de la glace blanche en dessous (rejette les bandes murales) et sépare les pistes adjacentes.
  */
 function detectHouseGeometry(info: IceAnalysis, hog: DetectedLine | null): HouseGeometry | null {
-  const { width, height, isHouseColor } = info;
+  const { width, height, luma, isRedHouse, isBlueHouse, isHouseColor } = info;
   const cx = width * 0.5;
   const yStart = Math.floor(height * 0.12);
   const defaultLimit = Math.floor(height * 0.56);
-  const xMinSearch = Math.floor(width * 0.03);
-  const xMaxSearch = Math.floor(width * 0.97);
+  const xMinSearch = Math.floor(width * 0.02);
+  const xMaxSearch = Math.floor(width * 0.98);
 
-  // Masque dynamique au-dessus de la hog line inclinée (avec marge de sécurité)
-  const marginAboveHog = height * 0.08;
+  const marginAboveHog = Math.max(8, Math.floor(height * 0.036));
   const maxYAtX = (x: number): number => {
     if (!hog) return defaultLimit;
     return Math.min(height - 4, Math.floor(hog.yCenter + hog.slope * (x - cx) - marginAboveHog));
   };
 
-  const rowCounts = new Int32Array(height);
-  const rowSpan = new Int32Array(height);
+  // 1) Localise la bande verticale de la maison (en exigeant de la glace blanche juste en dessous)
+  const rowCountsAll = new Int32Array(height);
+  const rowSpanAll = new Int32Array(height);
+  const rowFirstAll = new Int32Array(height).fill(-1);
+  const rowLastAll = new Int32Array(height).fill(-1);
   for (let y = yStart; y < height - 10; y++) {
     const row = y * width;
     let first = -1;
@@ -207,35 +223,85 @@ function detectHouseGeometry(info: IceAnalysis, hog: DetectedLine | null): House
         last = x;
       }
     }
-    rowCounts[y] = cnt;
-    rowSpan[y] = first >= 0 ? last - first : 0;
+    rowCountsAll[y] = cnt;
+    rowFirstAll[y] = first;
+    rowLastAll[y] = last;
+    rowSpanAll[y] = first >= 0 ? last - first : 0;
   }
 
   let bestRow = yStart;
   let bestRowScore = 0;
-  const rowWin = Math.max(3, Math.floor(height * 0.025));
+  const rowWin = Math.max(2, Math.floor(height * 0.014));
+  const iceCheckOffset = Math.max(5, Math.floor(height * 0.032));
+
   for (let y = yStart + rowWin; y < height - 10 - rowWin; y++) {
     let s = 0;
+    let xLo = width;
+    let xHi = 0;
     for (let dy = -rowWin; dy <= rowWin; dy++) {
-      if (rowSpan[y + dy] >= width * 0.18) {
-        s += rowCounts[y + dy];
+      const yy = y + dy;
+      if (rowSpanAll[yy] >= width * 0.16) {
+        s += rowCountsAll[yy];
+        if (rowFirstAll[yy] >= 0 && rowFirstAll[yy] < xLo) xLo = rowFirstAll[yy];
+        if (rowLastAll[yy] > xHi) xHi = rowLastAll[yy];
       }
     }
-    if (s > bestRowScore) {
-      bestRowScore = s;
+    if (s <= 0 || xHi <= xLo) continue;
+
+    // Vérifie qu'il y a de la glace blanche claire juste sous la bande candidate
+    const checkY = Math.min(height - 2, y + rowWin + iceCheckOffset);
+    let brightIce = 0;
+    let totalIce = 0;
+    for (let x = xLo; x <= xHi; x += 3) {
+      if (checkY >= maxYAtX(x) + marginAboveHog) continue;
+      totalIce++;
+      if (luma[checkY * width + x] > 145) brightIce++;
+    }
+    const iceFactor = totalIce >= 6 ? brightIce / totalIce : 0.5;
+    if (iceFactor < 0.45) continue;
+
+    const weighted = s * (0.35 + 0.65 * iceFactor);
+    if (weighted > bestRowScore) {
+      bestRowScore = weighted;
       bestRow = y;
     }
   }
 
-  if (bestRowScore < width * 0.30) return null;
+  if (bestRowScore < width * 0.22) return null;
 
-  const minHouseRowPixels = Math.max(7, Math.floor(width * 0.10));
+  // 2) Identifie la couleur dominante de l'anneau extérieur de 12 pieds (bleu ou rouge)
+  // Cela élimine automatiquement un bandeau de fond de piste de couleur différente (ex. bande rouge au-dessus d'une maison bleue).
+  let blueCount = 0;
+  let redCount = 0;
+  for (let y = Math.max(yStart, bestRow - rowWin); y <= Math.min(height - 11, bestRow + rowWin); y++) {
+    const row = y * width;
+    for (let x = xMinSearch; x < xMaxSearch; x++) {
+      if (y >= maxYAtX(x)) continue;
+      if (isBlueHouse[row + x]) blueCount++;
+      if (isRedHouse[row + x]) redCount++;
+    }
+  }
+  const outerMask = blueCount >= redCount ? isBlueHouse : isRedHouse;
+
+  const rowCounts = new Int32Array(height);
+  for (let y = yStart; y < height - 10; y++) {
+    const row = y * width;
+    let cnt = 0;
+    for (let x = xMinSearch; x < xMaxSearch; x++) {
+      if (y < maxYAtX(x) && outerMask[row + x]) cnt++;
+    }
+    rowCounts[y] = cnt;
+  }
+
+  const minHouseRowPixels = Math.max(6, Math.floor(width * 0.08));
+  const maxRowGap = Math.max(2, Math.floor(height * 0.016));
+
   let yBandTop = bestRow;
   let gap = 0;
   for (let y = bestRow; y >= yStart; y--) {
     if (rowCounts[y] < minHouseRowPixels) {
       gap++;
-      if (gap >= Math.max(2, Math.floor(height * 0.018))) break;
+      if (gap >= maxRowGap) break;
     } else {
       gap = 0;
       yBandTop = y;
@@ -247,72 +313,78 @@ function detectHouseGeometry(info: IceAnalysis, hog: DetectedLine | null): House
   for (let y = bestRow; y < height - 10; y++) {
     if (rowCounts[y] < minHouseRowPixels) {
       gap++;
-      if (gap >= Math.max(2, Math.floor(height * 0.018))) break;
+      if (gap >= maxRowGap) break;
     } else {
       gap = 0;
       yBandBot = y;
     }
   }
 
+  // 3) Segmente les maisons distinctes en X (sépare la piste principale d'une piste voisine)
   const colCounts = new Int32Array(width);
   for (let y = yBandTop; y <= yBandBot; y++) {
     const row = y * width;
     for (let x = xMinSearch; x < xMaxSearch; x++) {
-      if (y < maxYAtX(x) && isHouseColor[row + x]) colCounts[x]++;
+      if (y < maxYAtX(x) && outerMask[row + x]) colCounts[x]++;
     }
   }
 
-  let peakX = Math.floor(width * 0.5);
-  let peakScore = 0;
-  const win = Math.max(5, Math.floor(width * 0.08));
-  for (let x = xMinSearch + win; x < xMaxSearch - win; x++) {
-    let sum = 0;
-    for (let dx = -win; dx <= win; dx++) sum += colCounts[x + dx];
-    const centerBias = 1 - 0.25 * Math.abs(x / width - 0.5);
-    const weighted = sum * centerBias;
-    if (weighted > peakScore) {
-      peakScore = weighted;
-      peakX = x;
-    }
+  const maxEmptyRun = Math.max(2, Math.floor(width * 0.015));
+  interface XBlob {
+    left: number;
+    right: number;
+    mass: number;
+    score: number;
   }
-
-  if (peakScore < 16) return null;
-
-  let leftBound = peakX;
-  let emptyRun = 0;
-  for (let x = peakX; x >= xMinSearch; x--) {
+  const blobs: XBlob[] = [];
+  let x = xMinSearch;
+  while (x < xMaxSearch) {
     if (colCounts[x] === 0) {
-      emptyRun++;
-      if (emptyRun >= Math.max(4, Math.floor(width * 0.03))) break;
-    } else {
-      emptyRun = 0;
-      leftBound = x;
+      x++;
+      continue;
+    }
+    const bLeft = x;
+    let bRight = x;
+    let mass = 0;
+    let emptyRun = 0;
+    while (x < xMaxSearch) {
+      if (colCounts[x] === 0) {
+        emptyRun++;
+        if (emptyRun >= maxEmptyRun) break;
+      } else {
+        emptyRun = 0;
+        bRight = x;
+        mass += colCounts[x];
+      }
+      x++;
+    }
+    const span = bRight - bLeft;
+    if (span >= width * 0.14 && mass >= 20) {
+      const midNorm = ((bLeft + bRight) * 0.5) / width;
+      const centerBias = 1 - 0.35 * Math.abs(midNorm - 0.5);
+      const clippedLeft = bLeft <= xMinSearch + 2;
+      const clippedRight = bRight >= xMaxSearch - 2;
+      const edgePenalty = clippedLeft || clippedRight ? 0.5 : 1.0;
+      blobs.push({ left: bLeft, right: bRight, mass, score: mass * centerBias * edgePenalty });
     }
   }
 
-  let rightBound = peakX;
-  emptyRun = 0;
-  for (let x = peakX; x < xMaxSearch; x++) {
-    if (colCounts[x] === 0) {
-      emptyRun++;
-      if (emptyRun >= Math.max(4, Math.floor(width * 0.03))) break;
-    } else {
-      emptyRun = 0;
-      rightBound = x;
-    }
-  }
+  if (blobs.length === 0) return null;
+  blobs.sort((a, b) => b.score - a.score);
+  const leftBound = blobs[0].left;
+  const rightBound = blobs[0].right;
 
   const pts: Point2D[] = [];
   for (let y = yBandTop; y <= yBandBot; y++) {
     const row = y * width;
-    for (let x = leftBound; x <= rightBound; x++) {
-      if (y < maxYAtX(x) && isHouseColor[row + x]) {
-        pts.push({ x, y });
+    for (let xx = leftBound; xx <= rightBound; xx++) {
+      if (y < maxYAtX(xx) && outerMask[row + xx]) {
+        pts.push({ x: xx, y });
       }
     }
   }
 
-  if (pts.length < 35) return null;
+  if (pts.length < 30) return null;
 
   const byX = [...pts].sort((a, b) => a.x - b.x);
   const byY = [...pts].sort((a, b) => a.y - b.y);
@@ -324,18 +396,16 @@ function detectHouseGeometry(info: IceAnalysis, hog: DetectedLine | null): House
   const yMin = byY[lowIdx].y;
   const yMax = byY[highIdx].y;
 
-  if (xMax - xMin < width * 0.12 || yMax - yMin < height * 0.035) {
+  if (xMax - xMin < width * 0.12 || yMax - yMin < height * 0.016) {
     return null;
   }
 
-  // Extrémités gauche et droite de l'ellipse de la maison (acceptent des Y différents en vue latérale)
   const sideSliceCount = Math.max(5, Math.floor(pts.length * 0.05));
   const leftYs = byX.slice(0, sideSliceCount).map((p) => p.y);
   const rightYs = byX.slice(pts.length - sideSliceCount).map((p) => p.y);
   let leftY = median(leftYs);
   let rightY = median(rightYs);
 
-  // Cohérence avec la pente de la hog line (la tee line s'incline dans le même sens, atténuée par la distance)
   if (hog) {
     const midY = (leftY + rightY) * 0.5;
     const obsSlope = (rightY - leftY) / Math.max(1, xMax - xMin);
@@ -348,7 +418,6 @@ function detectHouseGeometry(info: IceAnalysis, hog: DetectedLine | null): House
     }
   }
 
-  // Sommet arrière (back line) : médiane en X des pixels les plus hauts de la maison
   const topSlice = byY.slice(0, Math.max(6, Math.floor(pts.length * 0.06)));
   const backX = median(topSlice.map((p) => p.x));
   const centerX = (xMin + xMax) * 0.5;
@@ -361,6 +430,89 @@ function detectHouseGeometry(info: IceAnalysis, hog: DetectedLine | null): House
     center: { x: centerX, y: centerY },
     pixelCount: pts.length,
   };
+}
+
+/**
+ * Suit la fine ligne centrale sombre partant du bouton vers la hog line.
+ * Permet de placer hogCenter.x avec précision même en forte vue latérale ou multi-pistes.
+ */
+function detectCenterLineOnHog(
+  info: IceAnalysis,
+  house: HouseGeometry,
+  hog: DetectedLine,
+): number | null {
+  const { width, height, luma, isColored } = info;
+  const cxPx = width * 0.5;
+  const x0 = house.center.x;
+  const y0 = house.center.y;
+  const xLo = Math.max(6, Math.floor(width * 0.08));
+  const xHi = Math.min(width - 7, Math.floor(width * 0.92));
+  const perpOffset = Math.max(2, Math.round(width * 0.012));
+
+  const scores: Array<{ hx: number; score: number }> = [];
+
+  for (let hx = xLo; hx <= xHi; hx += 2) {
+    const hy = hog.yCenter + hog.slope * (hx - cxPx);
+    const dx = hx - x0;
+    const dy = hy - y0;
+    const len = Math.hypot(dx, dy);
+    if (len < height * 0.06 || dy < height * 0.04) continue;
+
+    const pxOff = (-dy / len) * perpOffset;
+    const pyOff = (dx / len) * perpOffset;
+
+    let hitSum = 0;
+    let validSamples = 0;
+    const steps = 28;
+    for (let s = 0; s < steps; s++) {
+      const u = 0.22 + (0.70 * s) / (steps - 1);
+      const px = Math.round(x0 + dx * u);
+      const py = Math.round(y0 + dy * u);
+      const ax = Math.round(px - pxOff);
+      const ay = Math.round(py - pyOff);
+      const bx = Math.round(px + pxOff);
+      const by = Math.round(py + pyOff);
+      if (
+        px < 1 || px >= width - 1 || py < 1 || py >= height - 1 ||
+        ax < 0 || ax >= width || ay < 0 || ay >= height ||
+        bx < 0 || bx >= width || by < 0 || by >= height
+      ) {
+        continue;
+      }
+
+      const idx = py * width + px;
+      if (isColored[idx]) continue;
+      const lA = luma[ay * width + ax];
+      const lB = luma[by * width + bx];
+      if (lA < 140 || lB < 140) continue;
+
+      let minCenter = luma[idx];
+      if (luma[idx - 1] < minCenter) minCenter = luma[idx - 1];
+      if (luma[idx + 1] < minCenter) minCenter = luma[idx + 1];
+
+      const surround = (lA + lB) * 0.5;
+      const drop = surround - minCenter;
+      validSamples++;
+      if (drop >= 5 && drop <= 75) {
+        hitSum += Math.min(1, drop / 16);
+      }
+    }
+
+    if (validSamples >= 12) {
+      scores.push({ hx, score: hitSum / validSamples });
+    }
+  }
+
+  if (scores.length < 10) return null;
+  let best = scores[0];
+  for (const s of scores) {
+    if (s.score > best.score) best = s;
+  }
+  const medScore = median(scores.map((s) => s.score));
+  if (best.score < 0.35 || best.score - medScore < 0.18) {
+    return null;
+  }
+  return best.hx;
 }
 
 /**
@@ -392,23 +544,26 @@ export function autoCalibrateFromFrame(
     ? { x: house.houseRight.x / width, y: house.houseRight.y / height }
     : fallback.houseRight;
 
-  // Position du centre de la hog line : milieu réel des pixels de la bande détectée
-  // (stable même en fort angle oblique, sans amplifier le bruit de la maison)
   let hogCenter: Point2D = {
     x: house ? house.center.x / width : fallback.hogCenter.x,
     y: fallback.hogCenter.y,
   };
   if (hog) {
     const cxPx = width * 0.5;
-    const hx = Math.abs(hog.slope) < 0.08 && house ? house.center.x : hog.midX;
+    const detectedCenterX = house ? detectCenterLineOnHog(info, house, hog) : null;
+    const hx =
+      detectedCenterX !== null
+        ? detectedCenterX
+        : Math.abs(hog.slope) < 0.08 && house
+          ? house.center.x
+          : hog.midX;
     const hy = hog.yCenter + hog.slope * (hx - cxPx);
     hogCenter = {
       x: Math.min(0.95, Math.max(0.05, hx / width)),
-      y: Math.min(0.96, Math.max(Math.max(houseLeft.y, houseRight.y) + 0.10, hy / height)),
+      y: Math.min(0.96, Math.max(Math.max(houseLeft.y, houseRight.y) + 0.06, hy / height)),
     };
   }
 
-  // Projette l'axe long (hogCenter -> centre de la maison) vers l'arrière pour placer backCenter.x sans dérive
   let backCenter: Point2D = fallback.backCenter;
   if (house) {
     const hogPxX = hogCenter.x * width;

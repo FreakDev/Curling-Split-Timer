@@ -3,9 +3,100 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { autoCalibrateFromFrame } from './autoCalibrate';
+import type { CalibrationPoints } from './geometry';
 import { SplitTracker } from './tracker';
 
 const samplePath = resolve(__dirname, '../samples/kH2LHNt6rzA.mp4');
+const pxl2047Path = resolve(__dirname, '../samples/PXL_20261219_204707942_throw_01.mp4');
+const pxl2054Throws = [1, 2, 3, 4, 5].map((i) =>
+  resolve(__dirname, `../samples/PXL_20261219_205449468_throw_0${i}.mp4`),
+);
+
+const CAL_PXL_2047: CalibrationPoints = {
+  backCenter: { x: 0.388, y: 0.412 },
+  houseLeft: { x: 0.200, y: 0.431 },
+  houseRight: { x: 0.632, y: 0.421 },
+  hogCenter: { x: 0.793, y: 0.553 },
+};
+
+const CAL_PXL_2054: CalibrationPoints = {
+  backCenter: { x: 0.644, y: 0.487 },
+  houseLeft: { x: 0.433, y: 0.498 },
+  houseRight: { x: 0.817, y: 0.501 },
+  hogCenter: { x: 0.362, y: 0.579 },
+};
+
+function decodeScaledVideo(
+  videoPath: string,
+  width: number,
+  height: number,
+): Uint8ClampedArray[] {
+  const raw = execFileSync(
+    'ffmpeg',
+    [
+      '-v', 'error',
+      '-i', videoPath,
+      '-vf', `scale=${width}:${height}`,
+      '-vsync', '0',
+      '-f', 'rawvideo',
+      '-pix_fmt', 'rgba',
+      'pipe:1',
+    ],
+    { maxBuffer: 400 * 1024 * 1024 },
+  );
+  const frameBytes = width * height * 4;
+  const numFrames = Math.floor(raw.length / frameBytes);
+  const frames: Uint8ClampedArray[] = [];
+  for (let i = 0; i < numFrames; i++) {
+    frames.push(new Uint8ClampedArray(raw.buffer, raw.byteOffset + i * frameBytes, frameBytes));
+  }
+  return frames;
+}
+
+function runTrackerOnFrames(
+  frames: Uint8ClampedArray[],
+  width: number,
+  height: number,
+  fps: number,
+  cal: CalibrationPoints,
+  bgFrameIdx: number,
+) {
+  const bgFrame = frames[bgFrameIdx < 0 ? frames.length + bgFrameIdx : bgFrameIdx];
+  const tracker = new SplitTracker({ bgLearnRate: 0 });
+  tracker.setCalibration(cal);
+  tracker.captureBackground(bgFrame, width, height);
+
+  const splits: Array<{ splitSec: number; tBack: number; tHog: number }> = [];
+  let prematureResets = 0;
+  let maxStepDx = 0;
+  let prevX: number | null = null;
+  let prevState = tracker.getState();
+
+  for (let i = 0; i < frames.length; i++) {
+    const res = tracker.processFrame(frames[i], width, height, i / fps);
+    if (prevState === 'TIMING' && res.state === 'READY') {
+      prematureResets++;
+    }
+    if (res.state === 'TIMING' && res.detection) {
+      if (prevX !== null) {
+        maxStepDx = Math.max(maxStepDx, Math.abs(res.detection.sheetX - prevX));
+      }
+      prevX = res.detection.sheetX;
+    } else if (res.state !== 'TIMING') {
+      prevX = null;
+    }
+    if (res.completedSplit) {
+      splits.push({
+        splitSec: res.completedSplit.splitSec,
+        tBack: res.completedSplit.tBack,
+        tHog: res.completedSplit.tHog,
+      });
+    }
+    prevState = res.state;
+  }
+
+  return { splits, prematureResets, maxStepDx };
+}
 
 describe.skipIf(!existsSync(samplePath))('real curling video validation (kH2LHNt6rzA)', () => {
   it('auto-calibrates and measures the split time on real footage', () => {
@@ -42,3 +133,82 @@ describe.skipIf(!existsSync(samplePath))('real curling video validation (kH2LHNt
     expect(splits[0]).toBeLessThan(3.7);
   });
 });
+
+describe.skipIf(!existsSync(pxl2047Path))(
+  'real side-angle video validation (PXL_20261219_204707942_throw_01)',
+  () => {
+    it('auto-calibrates and tracks the stone without broom jumps or premature resets', () => {
+      const W = 270;
+      const H = 480;
+      const frames = decodeScaledVideo(pxl2047Path, W, H);
+      const emptyIce = frames[frames.length - 15];
+
+      const auto = autoCalibrateFromFrame(emptyIce, W, H);
+      expect(auto.confidence).toBeGreaterThan(0.7);
+      // Vérifie que la maison n'est pas fusionnée avec la piste adjacente et que la hog line est bien placée
+      expect(auto.points.houseRight.x).toBeLessThan(0.72);
+      expect(Math.abs(auto.points.hogCenter.y - CAL_PXL_2047.hogCenter.y)).toBeLessThan(0.03);
+      expect(Math.abs(auto.points.hogCenter.x - CAL_PXL_2047.hogCenter.x)).toBeLessThan(0.06);
+
+      // Suivi avec calibration de référence (vérité terrain visuelle ~3.46 s)
+      const calRun = runTrackerOnFrames(frames, W, H, 30, CAL_PXL_2047, -15);
+      expect(calRun.prematureResets).toBe(0);
+      expect(calRun.maxStepDx).toBeLessThan(0.30);
+      expect(calRun.splits).toHaveLength(1);
+      expect(calRun.splits[0].splitSec).toBeGreaterThan(3.30);
+      expect(calRun.splits[0].splitSec).toBeLessThan(3.60);
+
+      // Suivi bout en bout avec auto-calibration seule
+      const autoRun = runTrackerOnFrames(frames, W, H, 30, auto.points, -15);
+      expect(autoRun.prematureResets).toBe(0);
+      expect(autoRun.splits).toHaveLength(1);
+      expect(autoRun.splits[0].splitSec).toBeGreaterThan(3.25);
+      expect(autoRun.splits[0].splitSec).toBeLessThan(3.70);
+    }, 20000);
+  },
+);
+
+describe.skipIf(!pxl2054Throws.every((p) => existsSync(p)))(
+  'real right-side low-angle throws validation (PXL_20261219_205449468_throw_01..05)',
+  () => {
+    // Vérité terrain visuelle (s) mesurée image par image sur back line -> hog line
+    const expectedThrows = [
+      { idx: 1, path: pxl2054Throws[0], gtSplit: 3.47, tol: 0.22 },
+      { idx: 2, path: pxl2054Throws[1], gtSplit: 3.38, tol: 0.22 },
+      { idx: 3, path: pxl2054Throws[2], gtSplit: 3.82, tol: 0.22 },
+      { idx: 4, path: pxl2054Throws[3], gtSplit: 3.83, tol: 0.22 },
+      { idx: 5, path: pxl2054Throws[4], gtSplit: 4.01, tol: 0.22 },
+    ];
+
+    it('auto-calibrates the low-angle oblique sheet accurately', () => {
+      const W = 270;
+      const H = 480;
+      const frames = decodeScaledVideo(pxl2054Throws[0], W, H);
+      const auto = autoCalibrateFromFrame(frames[frames.length - 15], W, H);
+
+      expect(auto.confidence).toBeGreaterThan(0.65);
+      expect(Math.abs(auto.points.backCenter.y - CAL_PXL_2054.backCenter.y)).toBeLessThan(0.02);
+      expect(Math.abs(auto.points.houseLeft.y - CAL_PXL_2054.houseLeft.y)).toBeLessThan(0.02);
+      expect(Math.abs(auto.points.houseRight.y - CAL_PXL_2054.houseRight.y)).toBeLessThan(0.02);
+      expect(Math.abs(auto.points.hogCenter.y - CAL_PXL_2054.hogCenter.y)).toBeLessThan(0.02);
+      expect(Math.abs(auto.points.hogCenter.x - CAL_PXL_2054.hogCenter.x)).toBeLessThan(0.06);
+    }, 20000);
+
+    for (const item of expectedThrows) {
+      it(`measures throw_0${item.idx} reliably without resets or broom jumps`, () => {
+        const W = 270;
+        const H = 480;
+        const frames = decodeScaledVideo(item.path, W, H);
+
+        // Teste à la fois avec glace vide en référence et avec la 1re image de la vidéo
+        for (const bgIdx of [-15, 0]) {
+          const run = runTrackerOnFrames(frames, W, H, 30, CAL_PXL_2054, bgIdx);
+          expect(run.prematureResets).toBe(0);
+          expect(run.maxStepDx).toBeLessThan(0.35);
+          expect(run.splits).toHaveLength(1);
+          expect(Math.abs(run.splits[0].splitSec - item.gtSplit)).toBeLessThan(item.tol);
+        }
+      }, 20000);
+    }
+  },
+);

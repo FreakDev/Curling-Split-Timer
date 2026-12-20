@@ -20,6 +20,7 @@ function renderSyntheticIceFrame(
   homography: SheetHomography,
   options: {
     stone?: { xM: number; yFrontM: number; includeThrower?: boolean };
+    broomHead?: { xM: number; yFrontM: number };
     adjacentSheetMotion?: { xM: number; yM: number };
   } = {},
 ): Uint8ClampedArray {
@@ -71,6 +72,15 @@ function renderSyntheticIceFrame(
             g = 30;
             b = 45;
           }
+        }
+      }
+
+      if (options.broomHead && s) {
+        const { xM, yFrontM } = options.broomHead;
+        if (Math.abs(s.x - xM) <= 0.12 && s.y >= yFrontM - 0.10 && s.y <= yFrontM) {
+          r = 235;
+          g = 190;
+          b = 25; // Tête de balai jaune vif sur la glace
         }
       }
 
@@ -221,5 +231,42 @@ describe('SplitTracker & autoCalibrate synthetic end-to-end', () => {
 
     expect(measured).not.toBeNull();
     expect(Math.abs(measured! - expectedSplit)).toBeLessThan(0.03);
+  });
+
+  it('stays locked on the granite stone and ignores a bright yellow broom head sliding ahead beside it', () => {
+    const tracker = new SplitTracker({ bgLearnRate: 0 });
+    tracker.setCalibration(calNorm);
+    const emptyIce = renderSyntheticIceFrame(width, height, homography);
+    tracker.captureBackground(emptyIce, width, height);
+
+    const expectedSplit = 3.55;
+    const speed = SHEET_CONSTANTS.SPLIT_DISTANCE_M / expectedSplit;
+    const dt = 1 / 30;
+    let t = 0;
+    let measured: number | null = null;
+    let maxLateralError = 0;
+    let prematureResets = 0;
+    let prevState = tracker.getState();
+
+    for (let y = -2.7; y <= 7.5; y += speed * dt) {
+      const frame = renderSyntheticIceFrame(width, height, homography, {
+        stone: { xM: 0.0, yFrontM: y, includeThrower: y < 5.0 },
+        // Balai jaune vif 60 cm sur le côté et légèrement en avance de 15 cm
+        broomHead: { xM: 0.60, yFrontM: y + 0.15 },
+      });
+      const res = tracker.processFrame(frame, width, height, t);
+      if (prevState === 'TIMING' && res.state === 'READY') prematureResets++;
+      if (res.state === 'TIMING' && res.detection) {
+        maxLateralError = Math.max(maxLateralError, Math.abs(res.detection.sheetX - 0.0));
+      }
+      if (res.completedSplit) measured = res.completedSplit.splitSec;
+      prevState = res.state;
+      t += dt;
+    }
+
+    expect(prematureResets).toBe(0);
+    expect(maxLateralError).toBeLessThan(0.20);
+    expect(measured).not.toBeNull();
+    expect(Math.abs(measured! - expectedSplit)).toBeLessThan(0.04);
   });
 });

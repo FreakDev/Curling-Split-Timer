@@ -14,7 +14,7 @@ import {
 import { SplitTracker, type SplitMeasurement, type StoneDetection } from './tracker';
 
 const STORAGE_KEY = 'cst:calibration:v1';
-const PROCESS_LONG_SIDE = 320;
+const PROCESS_LONG_SIDE = 480;
 
 interface VideoRect {
   x: number;
