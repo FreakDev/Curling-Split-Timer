@@ -496,15 +496,23 @@ async function openCameraStream(): Promise<MediaStream> {
     );
   }
 
+  // Les navigateurs mobiles évaluent width/height dans le repère natif du capteur (paysage),
+  // puis tournent l'image selon l'orientation de l'écran. Demander un format « portrait »
+  // (ex. 1280x1920) poussait Chrome à recadrer le capteur : on obtenait une image paysage
+  // amputée du haut et du bas. On demande donc le format natif 4:3 du capteur, sans
+  // recadrage ni rééchantillonnage (resizeMode: 'none'), pour garder tout le champ de vision.
+  const fullSensorVideo = {
+    facingMode: { ideal: 'environment' },
+    frameRate: { ideal: 60 },
+    width: { ideal: 1920 },
+    height: { ideal: 1440 },
+    resizeMode: 'none',
+  } as MediaTrackConstraints;
+
   const attempts: MediaStreamConstraints[] = [
     {
       audio: false,
-      video: {
-        facingMode: { ideal: 'environment' },
-        frameRate: { ideal: 60 },
-        width: { ideal: 1280 },
-        height: { ideal: 1920 },
-      },
+      video: fullSensorVideo,
     },
     {
       audio: false,
@@ -718,6 +726,9 @@ btnToggleCal.addEventListener('click', () => {
 });
 
 window.addEventListener('resize', drawOverlay);
+// Quand le téléphone pivote, le flux caméra change de dimensions (paysage <-> portrait) :
+// on redessine les repères sur le nouveau rectangle vidéo.
+video.addEventListener('resize', drawOverlay);
 window.addEventListener('orientationchange', () => {
   window.setTimeout(drawOverlay, 150);
 });
