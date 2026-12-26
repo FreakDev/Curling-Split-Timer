@@ -178,6 +178,8 @@ function updateStatusUi(state: string, liveElapsedSec: number | null): void {
   } else if (state === 'COOLDOWN') {
     statusDot.classList.add('cooldown');
     statusText.textContent = 'Temps mesuré — réarmement auto';
+  } else if (state === 'NO_ICE') {
+    statusText.textContent = 'Glace non reconnue — cadrez la piste et calibrez';
   } else {
     statusText.textContent = 'Capture de la glace vide requise';
   }
@@ -621,6 +623,10 @@ function captureBackgroundNow(): void {
     return;
   }
   tracker.captureBackground(frame.data, frame.width, frame.height);
+  if (tracker.getState() === 'NO_ICE') {
+    showHint('Pas de glace reconnue entre les repères : cadrez la piste puis recalibrez.', 4000);
+    return;
+  }
   showHint('Glace vide enregistrée : le chronomètre est armé.', 2500);
 }
 

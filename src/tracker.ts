@@ -9,7 +9,7 @@ import {
   type SheetHomography,
 } from './geometry';
 
-export type TrackerState = 'NO_BG' | 'READY' | 'TIMING' | 'COOLDOWN';
+export type TrackerState = 'NO_BG' | 'NO_ICE' | 'READY' | 'TIMING' | 'COOLDOWN';
 
 export interface StoneDetection {
   sheetX: number;
@@ -60,6 +60,14 @@ export interface TrackerOptions {
   cooldownClearSec?: number;
   /** Taux d'adaptation lente du fond en mode READY (0 pour désactiver) */
   bgLearnRate?: number;
+  /** Exige que le couloir calibré ressemble à de la glace (clair, peu saturé) pour détecter */
+  requireIceScene?: boolean;
+  /** Part minimale du couloir de fond reconnue comme glace */
+  minIceFraction?: number;
+  /** Nombre minimal de détections cohérentes avant de valider une piste en mode READY */
+  confirmMinObservations?: number;
+  /** Vitesse minimale de glisse (régression sur la piste) pour afficher une pierre et valider un lancer (m/s) */
+  confirmTimingSpeedMps?: number;
 }
 
 const DEFAULT_OPTIONS: Required<TrackerOptions> = {
@@ -74,7 +82,28 @@ const DEFAULT_OPTIONS: Required<TrackerOptions> = {
   lostTimeoutSec: 1.4,
   cooldownClearSec: 0.65,
   bgLearnRate: 0.004,
+  requireIceScene: true,
+  minIceFraction: 0.5,
+  confirmMinObservations: 5,
+  confirmTimingSpeedMps: 1.1,
 };
+
+/** Durée de stabilité (s) avant de réapprendre un fond devenu obsolète (téléphone déplacé, lumière) */
+const STALE_BG_STABLE_SEC = 1.2;
+/** Part du couloir différente du fond au-delà de laquelle le fond est jugé obsolète */
+const STALE_BG_DIFF_FRACTION = 0.22;
+/** Fenêtre (s) d'historique des détections brutes servant à valider une piste */
+const TRACK_WINDOW_SEC = 0.8;
+/** Écart latéral maximal à la ligne centrale d'une pierre lancée, marge de calibration comprise (m) */
+const MAX_THROW_OFFSET_M = 1.0;
+/** Distance parcourue après la back line avant de rendre visible un chronométrage (m) */
+const TIMING_CONFIRM_DIST_M = 1.5;
+
+interface TrackPoint {
+  t: number;
+  x: number;
+  y: number;
+}
 
 const BIN_STEP_M = 0.08;
 const X_COL_STEP_M = 0.12;
@@ -84,7 +113,12 @@ interface RecentCorridorFrame {
   luma: Uint8Array;
   rg: Int8Array;
   rb: Int8Array;
+  /** Vignette de luminance de toute l'image (1/3) pour détecter un mouvement global de caméra */
+  thumb: Float32Array;
 }
+
+const THUMB_STEP = 3;
+const THUMB_MAX_SHIFT = 3;
 
 interface CandidateStone {
   sheetX: number;
@@ -146,12 +180,24 @@ export class SplitTracker {
   private nextMeasurementId = 1;
   private lastSplit: SplitMeasurement | null = null;
 
+  // Validation temporelle (READY) et garde-fous de scène
+  private readyTrack: TrackPoint[] = [];
+  /** Lancer en cours de chronométrage interne mais pas encore validé (invisible pour l'interface) */
+  private timingConfirmed = false;
+  private timingTrack: TrackPoint[] = [];
+  private iceFraction = 1;
+  private lastDiffFraction = 0;
+  private lastMotionFraction = 0;
+  private lastGlobalDisturbance = false;
+  private staleSince: number | null = null;
+  private iceRetryAt = 0;
+
   constructor(options: TrackerOptions = {}) {
     this.opts = { ...DEFAULT_OPTIONS, ...options };
   }
 
   public getState(): TrackerState {
-    return this.state;
+    return this.state === 'TIMING' && !this.timingConfirmed ? 'READY' : this.state;
   }
 
   public getLastSplit(): SplitMeasurement | null {
@@ -160,6 +206,88 @@ export class SplitTracker {
 
   public hasBackground(): boolean {
     return this.bgR !== null;
+  }
+
+  /** Statistiques de scène (diagnostic) : part de glace du fond, différence au fond, mouvement global. */
+  public getSceneStats(): {
+    iceFraction: number;
+    diffFraction: number;
+    motionFraction: number;
+    globalDisturbance: boolean;
+  } {
+    return {
+      iceFraction: this.iceFraction,
+      diffFraction: this.lastDiffFraction,
+      motionFraction: this.lastMotionFraction,
+      globalDisturbance: this.lastGlobalDisturbance,
+    };
+  }
+
+  private buildThumb(rgba: Uint8ClampedArray): Float32Array {
+    const tw = Math.floor(this.width / THUMB_STEP);
+    const th = Math.floor(this.height / THUMB_STEP);
+    const thumb = new Float32Array(tw * th);
+    const w = this.width;
+    for (let ty = 0; ty < th; ty++) {
+      for (let tx = 0; tx < tw; tx++) {
+        let sum = 0;
+        for (let dy = 0; dy < THUMB_STEP; dy++) {
+          let o = ((ty * THUMB_STEP + dy) * w + tx * THUMB_STEP) * 4;
+          for (let dx = 0; dx < THUMB_STEP; dx++, o += 4) {
+            sum += 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
+          }
+        }
+        thumb[ty * tw + tx] = sum / (THUMB_STEP * THUMB_STEP);
+      }
+    }
+    return thumb;
+  }
+
+  /**
+   * Détecte un changement global de l'image entre deux instants : translation de toute la scène
+   * (téléphone bougé, secousse, panoramique) ou saut brutal de luminosité.
+   * Un joueur ou une pierre ne déplacent qu'une petite partie de l'image et ne déclenchent pas ce test.
+   */
+  private isGlobalDisturbance(cur: Float32Array, ref: Float32Array): boolean {
+    const tw = Math.floor(this.width / THUMB_STEP);
+    const th = Math.floor(this.height / THUMB_STEP);
+    const m = THUMB_MAX_SHIFT;
+    let sumCur = 0;
+    let sumRef = 0;
+    for (let i = 0; i < cur.length; i++) {
+      sumCur += cur[i];
+      sumRef += ref[i];
+    }
+    if (sumRef <= 0) return false;
+    const ratio = sumCur / sumRef;
+    if (ratio < 0.8 || ratio > 1.25) return true;
+
+    const sad = (sx: number, sy: number): number => {
+      let acc = 0;
+      let n = 0;
+      for (let y = m; y < th - m; y += 2) {
+        const rowC = y * tw;
+        const rowR = (y + sy) * tw;
+        for (let x = m; x < tw - m; x += 2) {
+          const d = Math.abs(cur[rowC + x] - ref[rowR + x + sx] * ratio);
+          acc += d < 40 ? d : 40;
+          n++;
+        }
+      }
+      return n > 0 ? acc / n : 0;
+    };
+
+    const sad0 = sad(0, 0);
+    if (sad0 < 2.5) return false;
+    let best = sad0;
+    for (let sy = -m; sy <= m; sy++) {
+      for (let sx = -m; sx <= m; sx++) {
+        if (sx === 0 && sy === 0) continue;
+        const v = sad(sx, sy);
+        if (v < best) best = v;
+      }
+    }
+    return best < sad0 * 0.72;
   }
 
   public setCalibration(calNormalized: CalibrationPoints): boolean {
@@ -200,8 +328,42 @@ export class SplitTracker {
       this.bgIceLuma = 200;
     }
 
+    this.iceFraction = this.computeIceFraction();
+    this.staleSince = null;
     this.resetRunState();
-    this.state = 'READY';
+  }
+
+  /**
+   * Part des pixels du couloir de fond qui ressemblent à de la glace (clairs et peu saturés).
+   * Une image sans piste (salle, mur, mire, main devant l'objectif) donne une valeur faible.
+   */
+  private computeIceFraction(): number {
+    const idxs = this.corridorIndices;
+    if (!idxs || idxs.length === 0 || !this.bgR || !this.bgG || !this.bgB || !this.bgLuma) return 1;
+    const step = Math.max(1, Math.floor(idxs.length / 3000));
+    const lumas: number[] = [];
+    for (let k = 0; k < idxs.length; k += step) lumas.push(this.bgLuma[idxs[k]]);
+    lumas.sort((a, b) => a - b);
+    const p90 = lumas[Math.floor(lumas.length * 0.9)];
+    const minIceLuma = Math.max(85, p90 * 0.62);
+    let ice = 0;
+    let total = 0;
+    for (let k = 0; k < idxs.length; k += step) {
+      const i = idxs[k];
+      const r = this.bgR[i];
+      const g = this.bgG[i];
+      const b = this.bgB[i];
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const sat = max > 0 ? (max - min) / max : 0;
+      total++;
+      if (this.bgLuma[i] >= minIceLuma && sat < 0.3) ice++;
+    }
+    return total > 0 ? ice / total : 1;
+  }
+
+  private sceneLooksLikeIce(): boolean {
+    return !this.opts.requireIceScene || this.iceFraction >= this.opts.minIceFraction;
   }
 
   public resetRunState(): void {
@@ -215,7 +377,11 @@ export class SplitTracker {
     this.lastDetTime = null;
     this.cooldownSince = null;
     this.recentFrames = [];
-    this.state = this.bgR ? 'READY' : 'NO_BG';
+    this.readyTrack = [];
+    this.timingConfirmed = false;
+    this.timingTrack = [];
+    this.staleSince = null;
+    this.state = !this.bgR ? 'NO_BG' : this.sceneLooksLikeIce() ? 'READY' : 'NO_ICE';
   }
 
   private ensureDimensions(width: number, height: number): void {
@@ -303,6 +469,10 @@ export class SplitTracker {
 
     this.binStoneAreaPx = binStoneAreaPx;
     this.binMetersPerPxY = binMetersPerPxY;
+    if (this.bgR) {
+      this.iceFraction = this.computeIceFraction();
+      this.resetRunState();
+    }
     return true;
   }
 
@@ -349,10 +519,59 @@ export class SplitTracker {
       };
     }
 
-    const detection = this.detectLeadingStone(rgba, timestampSec);
+    // Pas de glace reconnue dans le couloir : aucune détection, nouvel essai périodique
+    if (this.state === 'NO_ICE') {
+      if (timestampSec >= this.iceRetryAt || timestampSec < this.iceRetryAt - 5) {
+        this.iceRetryAt = timestampSec + 1.0;
+        this.captureBackground(rgba, width, height);
+      }
+      if (this.state === 'NO_ICE') {
+        return {
+          state: this.state,
+          detection: null,
+          liveElapsedSec: null,
+          completedSplit: null,
+          lastSplit: this.lastSplit,
+        };
+      }
+    }
+
+    let detection = this.detectLeadingStone(rgba, timestampSec);
+
+    // Changement global de l'image (caméra bougée, secousse, saut de lumière) : rien n'est fiable
+    if (this.lastGlobalDisturbance) {
+      detection = null;
+      this.readyTrack = [];
+      if (this.state === 'TIMING' && !this.timingConfirmed) {
+        this.tBack = null;
+        this.state = 'READY';
+      }
+    }
 
     if (this.state === 'READY' && !detection && this.opts.bgLearnRate > 0) {
       this.adaptBackground(rgba, this.opts.bgLearnRate);
+    }
+
+    // Fond obsolète (téléphone déplacé, éclairage changé) : on réapprend la glace une fois l'image stable
+    if (this.state === 'READY' || this.state === 'COOLDOWN') {
+      const stale =
+        this.lastDiffFraction > STALE_BG_DIFF_FRACTION && this.lastMotionFraction < 0.04;
+      if (!stale) {
+        this.staleSince = null;
+      } else if (this.staleSince === null) {
+        this.staleSince = timestampSec;
+      } else if (timestampSec - this.staleSince >= STALE_BG_STABLE_SEC) {
+        this.captureBackground(rgba, width, height);
+        return {
+          state: this.state,
+          detection: null,
+          liveElapsedSec: null,
+          completedSplit: null,
+          lastSplit: this.lastSplit,
+        };
+      }
+    } else {
+      this.staleSince = null;
     }
 
     return this.stepStateMachine(detection, timestampSec);
@@ -458,7 +677,9 @@ export class SplitTracker {
         }
       }
     }
-    this.recentFrames.push({ t, luma: curLuma, rg: curRG, rb: curRB });
+    const thumb = this.buildThumb(rgba);
+    this.lastGlobalDisturbance = refFrame ? this.isGlobalDisturbance(thumb, refFrame.thumb) : false;
+    this.recentFrames.push({ t, luma: curLuma, rg: curRG, rb: curRB, thumb });
     while (this.recentFrames.length > 2 && t - this.recentFrames[0].t > 0.50) {
       this.recentFrames.shift();
     }
@@ -476,6 +697,23 @@ export class SplitTracker {
         ratios.sort((a, b) => a - b);
         recentGain = Math.min(1.25, Math.max(0.8, ratios[Math.floor(ratios.length * 0.5)]));
       }
+    }
+
+    // Mesure globale : part du couloir qui diffère du fond et part qui bouge (échantillonnée)
+    {
+      const step = Math.max(1, Math.floor(corridorLen / 2500));
+      let diffN = 0;
+      let motionN = 0;
+      let n = 0;
+      for (let k = 0; k < corridorLen; k += step) {
+        const i = corridorIndices[k];
+        n++;
+        const l = curLuma[k];
+        if (Math.abs(bgLuma[i] * gain - l) > darkThresh) diffN++;
+        if (refFrame && Math.abs(refFrame.luma[k] * recentGain - l) > 16) motionN++;
+      }
+      this.lastDiffFraction = n > 0 ? diffN / n : 0;
+      this.lastMotionFraction = n > 0 && refFrame ? motionN / n : 0;
     }
 
     fgMask.fill(0);
@@ -834,6 +1072,99 @@ export class SplitTracker {
     };
   }
 
+  /** Ajoute une détection brute à la piste courante, ou en démarre une nouvelle si elle est incohérente. */
+  private pushReadyTrack(det: StoneDetection, t: number): void {
+    SplitTracker.pushTrack(this.readyTrack, det, t, this.getMetersPerPxY(det.sheetY));
+  }
+
+  private static pushTrack(track: TrackPoint[], det: StoneDetection, t: number, mpp: number): void {
+    const last = track.length > 0 ? track[track.length - 1] : null;
+    if (last) {
+      const dt = t - last.t;
+      const maxDy = Math.max(0.6, 6.0 * dt + 4 * mpp);
+      if (
+        dt <= 0 ||
+        dt > 0.35 ||
+        Math.abs(det.sheetX - last.x) > 0.25 + 0.8 * dt ||
+        Math.abs(det.sheetY - last.y) > maxDy
+      ) {
+        track.length = 0;
+      }
+    }
+    track.push({ t, x: det.sheetX, y: det.sheetY });
+    while (track.length > 0 && t - track[0].t > TRACK_WINDOW_SEC) {
+      track.shift();
+    }
+  }
+
+  /**
+   * Une pierre lancée glisse vers la hog line : détections nombreuses et rapprochées,
+   * progression régulière vers l'avant, trajectoire quasi rectiligne en X.
+   * Les pieds d'un joueur immobile, un balai agité ou du bruit ne satisfont pas ces critères.
+   */
+  private isReadyTrackConfirmed(): boolean {
+    return this.isTrackConfirmed(this.readyTrack, this.opts.confirmTimingSpeedMps, 0, 0.3);
+  }
+
+  private isTrackConfirmed(
+    track: TrackPoint[],
+    minSpeed: number,
+    maxBackSteps: number,
+    minSpan: number,
+  ): boolean {
+    const n = track.length;
+    if (n < this.opts.confirmMinObservations) return false;
+    const first = track[0];
+    const last = track[n - 1];
+    const span = last.t - first.t;
+    if (span < minSpan) return false;
+    // Densité : au moins ~60% des images de la fenêtre portent une détection
+    const meanDt = span / (n - 1);
+    if (meanDt > 0.12) return false;
+
+    let st = 0;
+    let sy = 0;
+    for (const p of track) {
+      st += p.t;
+      sy += p.y;
+    }
+    const mt = st / n;
+    const my = sy / n;
+    let num = 0;
+    let den = 0;
+    for (const p of track) {
+      num += (p.t - mt) * (p.y - my);
+      den += (p.t - mt) ** 2;
+    }
+    if (den <= 0) return false;
+    const vy = num / den;
+    if (vy < minSpeed) return false;
+
+    const mpp = this.getMetersPerPxY(last.y);
+    if (last.y - first.y < Math.max(0.3, 3 * mpp)) return false;
+
+    let resid = 0;
+    let backSteps = 0;
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    for (let k = 0; k < n; k++) {
+      const p = track[k];
+      const e = p.y - (my + vy * (p.t - mt));
+      resid += e * e;
+      if (p.x < xMin) xMin = p.x;
+      if (p.x > xMax) xMax = p.x;
+      if (k > 0 && p.y < track[k - 1].y - Math.max(0.12, 1.5 * mpp)) backSteps++;
+    }
+    const rms = Math.sqrt(resid / n);
+    if (rms > Math.max(0.2, 2.5 * mpp)) return false;
+    if (backSteps > maxBackSteps) return false;
+    if (xMax - xMin > 0.45) return false;
+    // Un lancer part du hack, sur la ligne centrale : entre back line et hog line la pierre reste près du centre
+    // (la visée ne l'écarte que de quelques dizaines de cm). Un joueur longeant le bord de la piste est rejeté.
+    if (Math.abs(last.x) > MAX_THROW_OFFSET_M) return false;
+    return true;
+  }
+
   private stepStateMachine(
     detection: StoneDetection | null,
     t: number,
@@ -865,7 +1196,20 @@ export class SplitTracker {
       this.lastDetTime = t;
     }
 
+    // Détection publiée (affichée) : seulement une piste validée, jamais une tache isolée
+    let published: StoneDetection | null = null;
+
     if (this.state === 'READY') {
+      if (validDet) {
+        this.pushReadyTrack(validDet, t);
+      } else if (this.readyTrack.length > 0 && t - this.readyTrack[this.readyTrack.length - 1].t > 0.35) {
+        this.readyTrack = [];
+      }
+      const confirmed = validDet !== null && this.isReadyTrackConfirmed();
+      if (confirmed) {
+        published = validDet;
+      }
+
       if (validDet && this.prevObs) {
         const dt = t - this.prevObs.t;
         if (dt > 0 && dt < 0.55) {
@@ -887,11 +1231,14 @@ export class SplitTracker {
             this.prevObs.y >= Y_BACK_M - 1.6 &&
             Math.max(vy, this.smoothVy) >= this.opts.minTriggerSpeedMps
           ) {
+            // Chronométrage interne lancé, mais invisible tant que la glisse n'est pas validée
             this.tBack = crossBack;
             this.trackX = validDet.sheetX;
             this.maxTimingY = validDet.sheetY;
             this.lastProgressTime = t;
             this.state = 'TIMING';
+            this.timingConfirmed = false;
+            this.timingTrack = this.readyTrack.slice();
           }
         }
       }
@@ -912,6 +1259,8 @@ export class SplitTracker {
         }
         this.trackX = this.trackX * 0.65 + validDet.sheetX * 0.35;
 
+        SplitTracker.pushTrack(this.timingTrack, validDet, t, this.getMetersPerPxY(validDet.sheetY));
+
         if (validDet.sheetY >= this.maxTimingY + 0.12 && validDet.sheetY <= this.maxTimingY + 1.8) {
           this.maxTimingY = validDet.sheetY;
           this.lastProgressTime = t;
@@ -930,7 +1279,11 @@ export class SplitTracker {
           );
           if (crossHog !== null) {
             const splitSec = crossHog - this.tBack;
-            if (splitSec >= this.opts.minSplitSec && splitSec <= this.opts.maxSplitSec) {
+            if (
+              this.timingConfirmed &&
+              splitSec >= this.opts.minSplitSec &&
+              splitSec <= this.opts.maxSplitSec
+            ) {
               completedSplit = {
                 id: this.nextMeasurementId++,
                 splitSec,
@@ -948,6 +1301,16 @@ export class SplitTracker {
             this.tBack = null;
           }
         }
+      }
+
+      // Validation : la pierre a nettement dépassé la back line en glissant régulièrement vers la hog line
+      if (
+        this.state === 'TIMING' &&
+        !this.timingConfirmed &&
+        this.maxTimingY >= Y_BACK_M + TIMING_CONFIRM_DIST_M &&
+        this.isTrackConfirmed(this.timingTrack, this.opts.confirmTimingSpeedMps, 0, 0.4)
+      ) {
+        this.timingConfirmed = true;
       }
 
       if (this.state === 'TIMING') {
@@ -977,12 +1340,33 @@ export class SplitTracker {
         this.cooldownSince !== null &&
         t - this.cooldownSince >= 1.2;
 
+      // Seule la pierre qui vient d'être chronométrée (au-delà de la hog line, dans son couloir) reste affichée
+      if (
+        validDet !== null &&
+        validDet.sheetY >= Y_HOG_M - 0.6 &&
+        Math.abs(validDet.sheetX - this.trackX) <= 0.6
+      ) {
+        published = validDet;
+      }
+
       if (newStoneAtHack || clearedZone || pastHogAndClear) {
         this.state = 'READY';
         this.cooldownSince = null;
         this.smoothVy = 0;
         this.smoothVx = 0;
+        this.readyTrack = [];
       }
+    }
+
+    if (this.state !== 'TIMING') {
+      this.timingConfirmed = false;
+      this.timingTrack = [];
+    }
+
+    // Un chronométrage non validé reste invisible : l'interface affiche toujours « prêt »
+    const visibleTiming = this.state === 'TIMING' && this.timingConfirmed;
+    if (visibleTiming && validDet) {
+      published = validDet;
     }
 
     if (validDet) {
@@ -994,9 +1378,9 @@ export class SplitTracker {
     }
 
     return {
-      state: this.state,
-      detection: validDet,
-      liveElapsedSec: this.state === 'TIMING' && this.tBack !== null ? Math.max(0, t - this.tBack) : null,
+      state: this.state === 'TIMING' && !visibleTiming ? 'READY' : this.state,
+      detection: published,
+      liveElapsedSec: visibleTiming && this.tBack !== null ? Math.max(0, t - this.tBack) : null,
       completedSplit,
       lastSplit: this.lastSplit,
     };

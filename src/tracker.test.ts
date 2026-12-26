@@ -269,4 +269,130 @@ describe('SplitTracker & autoCalibrate synthetic end-to-end', () => {
     expect(measured).not.toBeNull();
     expect(Math.abs(measured! - expectedSplit)).toBeLessThan(0.04);
   });
+  it('stays silent when the calibrated corridor does not show a curling sheet', () => {
+    // Scène sans piste (couleurs vives, motif animé) avec une tache sombre qui traverse l'image
+    const tracker = new SplitTracker();
+    tracker.setCalibration(calNorm);
+    const dt = 1 / 30;
+    let published = 0;
+    let splits = 0;
+    let timing = 0;
+    for (let f = 0; f < 150; f++) {
+      const rgba = new Uint8ClampedArray(width * height * 4);
+      for (let py = 0; py < height; py++) {
+        for (let px = 0; px < width; px++) {
+          const o = (py * width + px) * 4;
+          const band = Math.floor((px + py + f * 3) / 20) % 4;
+          rgba[o] = [200, 40, 60, 120][band];
+          rgba[o + 1] = [60, 160, 50, 90][band];
+          rgba[o + 2] = [40, 60, 190, 30][band];
+          rgba[o + 3] = 255;
+        }
+      }
+      const cy = Math.round(height * 0.2 + f * 1.5);
+      for (let py = cy; py < cy + 8 && py < height; py++) {
+        for (let px = 80; px < 90; px++) {
+          const o = (py * width + px) * 4;
+          rgba[o] = 20;
+          rgba[o + 1] = 20;
+          rgba[o + 2] = 20;
+        }
+      }
+      const res = tracker.processFrame(rgba, width, height, f * dt);
+      if (res.detection) published++;
+      if (res.state === 'TIMING') timing++;
+      if (res.completedSplit) splits++;
+    }
+    expect(tracker.getState()).toBe('NO_ICE');
+    expect(published).toBe(0);
+    expect(timing).toBe(0);
+    expect(splits).toBe(0);
+  });
+
+  it('ignores a player shuffling back and forth across the back line', () => {
+    // Pieds d'un joueur qui piétine autour de la back line : franchissements rapides vers l'avant,
+    // mais aucune glisse régulière vers la hog line -> ni détection affichée ni chrono
+    const tracker = new SplitTracker({ bgLearnRate: 0 });
+    tracker.setCalibration(calNorm);
+    const emptyIce = renderSyntheticIceFrame(width, height, homography);
+    tracker.captureBackground(emptyIce, width, height);
+    const dt = 1 / 30;
+    let published = 0;
+    let timing = 0;
+    let splits = 0;
+    for (let f = 0; f < 240; f++) {
+      const t = f * dt;
+      const y = SHEET_CONSTANTS.Y_BACK_M + 0.45 * Math.sin((2 * Math.PI * t) / 1.2);
+      const frame = renderSyntheticIceFrame(width, height, homography, {
+        stone: { xM: 0.1, yFrontM: y, includeThrower: true },
+      });
+      const res = tracker.processFrame(frame, width, height, t);
+      if (res.detection) published++;
+      if (res.state === 'TIMING') timing++;
+      if (res.completedSplit) splits++;
+    }
+    expect(published).toBe(0);
+    expect(timing).toBe(0);
+    expect(splits).toBe(0);
+  });
+
+  it('ignores camera shake, then still times the next real throw', () => {
+    const tracker = new SplitTracker({ bgLearnRate: 0 });
+    tracker.setCalibration(calNorm);
+    const emptyIce = renderSyntheticIceFrame(width, height, homography);
+    tracker.captureBackground(emptyIce, width, height);
+    // Pierre immobile près du hack pendant que le téléphone tremble
+    const restingStone = renderSyntheticIceFrame(width, height, homography, {
+      stone: { xM: 0.2, yFrontM: -2.4, includeThrower: true },
+    });
+    const shift = (src: Uint8ClampedArray, dx: number, dy: number): Uint8ClampedArray => {
+      const out = new Uint8ClampedArray(src.length);
+      for (let py = 0; py < height; py++) {
+        const sy = Math.min(height - 1, Math.max(0, py - dy));
+        for (let px = 0; px < width; px++) {
+          const sx = Math.min(width - 1, Math.max(0, px - dx));
+          const o = (py * width + px) * 4;
+          const so = (sy * width + sx) * 4;
+          out[o] = src[so];
+          out[o + 1] = src[so + 1];
+          out[o + 2] = src[so + 2];
+          out[o + 3] = 255;
+        }
+      }
+      return out;
+    };
+    const dt = 1 / 30;
+    let t = 0;
+    let shakePublished = 0;
+    let shakeTiming = 0;
+    for (let f = 0; f < 120; f++) {
+      const dx = Math.round(7 * Math.sin(f * 0.5));
+      const dy = Math.round(9 * Math.sin(f * 0.37 + 1));
+      const res = tracker.processFrame(shift(restingStone, dx, dy), width, height, t);
+      if (res.detection) shakePublished++;
+      if (res.state === 'TIMING' || res.completedSplit) shakeTiming++;
+      t += dt;
+    }
+    expect(shakePublished).toBe(0);
+    expect(shakeTiming).toBe(0);
+
+    // Caméra de nouveau stable : un vrai lancer doit être chronométré normalement
+    for (let k = 0; k < 45; k++) {
+      tracker.processFrame(restingStone, width, height, t);
+      t += dt;
+    }
+    const expectedSplit = 3.7;
+    const speed = SHEET_CONSTANTS.SPLIT_DISTANCE_M / expectedSplit;
+    let measured: number | null = null;
+    for (let y = -2.4; y <= 7.5; y += speed * dt) {
+      const frame = renderSyntheticIceFrame(width, height, homography, {
+        stone: { xM: 0.2, yFrontM: y, includeThrower: y < 4.5 },
+      });
+      const res = tracker.processFrame(frame, width, height, t);
+      if (res.completedSplit) measured = res.completedSplit.splitSec;
+      t += dt;
+    }
+    expect(measured).not.toBeNull();
+    expect(Math.abs(measured! - expectedSplit)).toBeLessThan(0.03);
+  });
 });

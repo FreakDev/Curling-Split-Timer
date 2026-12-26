@@ -212,3 +212,85 @@ describe.skipIf(!pxl2054Throws.every((p) => existsSync(p)))(
     }
   },
 );
+
+// Prises du 24/12 (portrait, caméra basse près de la hog line côté arrivée, piste en diagonale).
+// Copies réduites en 270x480 déposées localement dans samples/ (non versionnées).
+const pxl1805 = (suffix: string) => resolve(__dirname, `../samples/PXL_20261224_180502091_${suffix}.mp4`);
+
+// Splits de référence (s) mesurés par l'algorithme avant le filtrage des fausses détections :
+// le filtrage ne doit ni perdre ces lancers ni décaler leur temps.
+const pxl1805Throws: Array<{ id: string; split: number }> = [
+  { id: '02', split: 3.87 },
+  { id: '03', split: 4.31 },
+  { id: '04', split: 4.19 },
+  { id: '05', split: 3.81 },
+  { id: '07', split: 3.87 },
+  { id: '09', split: 4.2 },
+  { id: '10', split: 4.14 },
+  { id: '11', split: 4.44 },
+  { id: '12', split: 4.07 },
+  { id: '13', split: 3.99 },
+  { id: '14', split: 4.18 },
+  { id: '15', split: 4.11 },
+  { id: '16', split: 3.98 },
+  { id: '17', split: 3.21 },
+];
+
+// Séquences sans lancer : joueurs qui marchent ou piétinent, pierre poussée à la main,
+// balai, téléphone déplacé, pierre renvoyée vers le hack.
+const pxl1805Negatives = [
+  'neg_walk_0009',
+  'neg_push_0210',
+  'neg_broom_0406',
+  'neg_phonemove_0455',
+  'neg_sendback_1318',
+];
+
+function runLikeApp(frames: Uint8ClampedArray[], width: number, height: number, fps: number) {
+  // Comme dans l'application : auto-calibration puis fond capturé automatiquement sur la 1re image
+  const tracker = new SplitTracker();
+  tracker.setCalibration(autoCalibrateFromFrame(frames[0], width, height).points);
+  const splits: number[] = [];
+  let published = 0;
+  let timingStarts = 0;
+  let prevState = '';
+  frames.forEach((f, i) => {
+    const res = tracker.processFrame(f, width, height, i / fps);
+    if (res.detection) published++;
+    if (res.state === 'TIMING' && prevState !== 'TIMING') timingStarts++;
+    if (res.completedSplit) splits.push(res.completedSplit.splitSec);
+    prevState = res.state;
+  });
+  return { splits, published, timingStarts };
+}
+
+describe.skipIf(!pxl1805Throws.every((x) => existsSync(pxl1805(`throw_${x.id}`))))(
+  'real low-angle diagonal throws (PXL_20261224_180502091)',
+  () => {
+    for (const item of pxl1805Throws) {
+      it(`still times throw_${item.id}`, () => {
+        const frames = decodeScaledVideo(pxl1805(`throw_${item.id}`), 270, 480);
+        const run = runLikeApp(frames, 270, 480, 30);
+        expect(run.timingStarts).toBe(1);
+        expect(run.splits).toHaveLength(1);
+        expect(Math.abs(run.splits[0] - item.split)).toBeLessThan(0.15);
+      }, 20000);
+    }
+  },
+);
+
+describe.skipIf(!pxl1805Negatives.every((n) => existsSync(pxl1805(n))))(
+  'real footage without any throw (PXL_20261224_180502091)',
+  () => {
+    for (const name of pxl1805Negatives) {
+      it(`never starts the timer on ${name}`, () => {
+        const frames = decodeScaledVideo(pxl1805(name), 270, 480);
+        const run = runLikeApp(frames, 270, 480, 30);
+        expect(run.splits).toHaveLength(0);
+        expect(run.timingStarts).toBe(0);
+        // Avant correction : 25 à 45 % des images affichaient une pierre fantôme
+        expect(run.published / frames.length).toBeLessThan(0.03);
+      }, 40000);
+    }
+  },
+);
